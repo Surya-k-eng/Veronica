@@ -1,0 +1,93 @@
+import torch
+import cv2
+import numpy as np
+from pathlib import Path
+from lightglue import LightGlue, SuperPoint
+from lightglue.utils import load_image, rbd
+
+torch.set_grad_enabled(False)       # faster
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+print(f"Using device: {device}")
+
+# ─── Config ────────────────────────────────────────────────
+SEED_IMAGE_PATH = "seed_images/seed.jpg"
+RESIZE_TO_MAX = 1024                # keep reasonable size
+MATCH_THRESHOLD = 0.9               # quite strict
+MIN_MATCHES = 15                    # consider it "found" above this
+
+# ─── Models ────────────────────────────────────────────────
+extractor = SuperPoint(max_num_keypoints=2048).eval().to(device)
+matcher = LightGlue(features='superpoint').eval().to(device)
+
+# Load seed (reference) image once
+print("Loading seed image...")
+seed_rgb, seed_tensor = load_image(SEED_IMAGE_PATH)
+seed_tensor = seed_tensor.to(device)
+with torch.inference_mode():
+    seed_feats = extractor.extract(seed_tensor.unsqueeze(0))
+
+print(f"Seed image has {seed_feats['keypoints'].shape[1]} keypoints")
+
+# ─── Open webcam ───────────────────────────────────────────
+cap = cv2.VideoCapture(0)
+
+if not cap.isOpened():
+    print("Cannot open webcam!")
+    exit()
+
+print("Webcam opened. Press 'q' to quit.")
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        print("Can't receive frame")
+        break
+
+    # Resize if very large
+    h, w = frame.shape[:2]
+    if max(h, w) > RESIZE_TO_MAX:
+        scale = RESIZE_TO_MAX / max(h, w)
+        frame = cv2.resize(frame, None, fx=scale, fy=scale)
+
+    # Prepare for LightGlue
+    live_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    live_tensor = torch.from_numpy(live_rgb / 255.0).permute(2, 0, 1).float()
+    live_tensor = live_tensor.to(device)
+
+    with torch.inference_mode():
+        live_feats = extractor.extract(live_tensor.unsqueeze(0))
+        feats0, feats1, matches = matcher({'image0': seed_feats, 'image1': live_feats})
+
+    # Get matched keypoints
+    kpts0 = rbd(feats0)['keypoints'][matches['matches0'] != -1]
+    kpts1 = rbd(feats1)['keypoints'][matches['matches0'][matches['matches0'] != -1]]
+
+    num_matches = len(kpts0)
+
+    # Draw result
+    display = frame.copy()
+    color = (0, 255, 0) if num_matches >= MIN_MATCHES else (0, 100, 255)
+
+    for i in range(num_matches):
+        x0, y0 = kpts0[i].cpu().numpy().astype(int)
+        x1, y1 = kpts1[i].cpu().numpy().astype(int)
+
+        # Draw line + circles
+        cv2.line(display, (x0, y0), (x1, y1), color, 1)
+        cv2.circle(display, (x0, y0), 3, (255, 0, 0), -1)
+        cv2.circle(display, (x1, y1), 3, color, -1)
+
+    # Text overlay
+    txt = f"Matches: {num_matches} / {MIN_MATCHES}  |  thresh={MATCH_THRESHOLD:.2f}"
+    cv2.putText(display, txt, (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
+                0.9, color, 2, cv2.LINE_AA)
+
+    cv2.imshow("Live matching vs seed", display)
+
+    if cv2.waitKey(1) & 0xFF == ord('q'):
+        break
+
+cap.release()
+cv2.destroyAllWindows()
+print("Done.")
